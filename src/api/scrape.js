@@ -442,6 +442,175 @@ function parseBjjFightByCoords(html, mat, fightNum) {
   return null
 }
 
+// ── bjjcompsystem "tournament day" page (all mats of one day) ─────────
+// e.g. https://www.bjjcompsystem.com/tournaments/3033/tournament_days/5400
+// Different markup from the category page, and paginated: 4 mats per page
+// (?page=1..N). Instead of scanning every page, we read the competitor list
+// the page embeds (search form) and ask the per-athlete endpoint
+// /tournament_days/by_competitor?competitor_id=ID, which lists that athlete's
+// fights across the whole tournament with mat, fight number and time.
+const BJJ_MATS_PER_PAGE = 4
+
+function parseBjjDayUrl(url) {
+  const m = (url || '').match(/^(https?:\/\/[^/]*bjjcompsystem\.com\/tournaments\/\d+)\/tournament_days\/(\d+)/)
+  return m ? { base: m[1], dayUrl: `${m[1]}/tournament_days/${m[2]}` } : null
+}
+
+function stripTags(str) {
+  return decodeHtmlEntities((str || '').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim()
+}
+
+function normalizeName(str) {
+  return (str || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
+// "11:54 AM" → "11:54" (24h)
+function to24h(h, m, period) {
+  let hh = parseInt(h, 10)
+  const p = (period || '').toUpperCase()
+  if (p === 'PM' && hh !== 12) hh += 12
+  if (p === 'AM' && hh === 12) hh = 0
+  return `${String(hh).padStart(2, '0')}:${m}`
+}
+
+// Competitor list [{ id, name }] from the day page's "by competitor" search form.
+export function parseBjjCompetitors(html) {
+  const form = html.match(/tournament-day__competitor-filter[\s\S]*?data-react-props="([^"]*)"/)
+  if (!form) return []
+  try {
+    const props = JSON.parse(decodeHtmlEntities(form[1]))
+    const list = typeof props.competitors === 'string' ? JSON.parse(props.competitors) : props.competitors
+    return (list || []).filter((c) => c && c.id && c.name).map((c) => ({ id: c.id, name: c.name }))
+  } catch {
+    return []
+  }
+}
+
+// Competitors whose name contains every word the user typed. Exact name wins.
+export function matchBjjCompetitors(competitors, fighterName) {
+  const target = normalizeName(fighterName)
+  if (!target) return []
+  const exact = competitors.filter((c) => normalizeName(c.name) === target)
+  if (exact.length) return exact
+  const tokens = target.split(' ')
+  return competitors.filter((c) => {
+    const words = normalizeName(c.name).split(' ')
+    return tokens.every((t) => words.includes(t))
+  })
+}
+
+// Map a bjjcompsystem match <li> class / card markup to our status vocabulary.
+// Only "match--created" (pending) has been observed; others are matched loosely.
+function bjjStatus(liClass, block) {
+  const c = (liClass || '').toLowerCase()
+  if (/run|progress|start|fighting|live/.test(c)) return 'live'
+  if (/finish|done|end|decid|complete|result/.test(c)) return 'finished'
+  if (/competitor--(loser|winner)/.test(block)) return 'finished'
+  return 'upcoming'
+}
+
+const MONTH_SORT = (md) => {
+  const m = (md || '').match(/(\d{1,2})\/(\d{1,2})/)
+  return m ? parseInt(m[1], 10) * 100 + parseInt(m[2], 10) : 0
+}
+
+// All fights of one athlete from the by_competitor page.
+export function parseBjjCompetitorMatches(html, fighterName) {
+  // The page renders the list twice (mobile + desktop); keep the first copy.
+  const startIdx = html.indexOf('tournament-day__matches')
+  if (startIdx < 0) return []
+  const nextCopy = html.indexOf('tournament-day__matches', startIdx + 1)
+  const section = html.slice(startIdx, nextCopy > 0 ? nextCopy : html.length)
+  const self = normalizeName(fighterName)
+
+  const items = section.split(/<li class='(match[^']*)'>/)
+  const fights = []
+  for (let i = 1; i < items.length; i += 2) {
+    const liClass = items[i]
+    const block = items[i + 1] || ''
+    const when = block.match(/search-match-header__when'>([\s\S]*?)<\/span>/)
+    const where = block.match(/search-match-header__where'>([\s\S]*?)<\/span>/)
+    const whenText = when ? stripTags(when[1]) : ''
+    const whereText = where ? stripTags(where[1]) : ''
+    const t = whenText.match(/(\d{1,2}):(\d{2})\s*(AM|PM)/i)
+    const day = (whenText.match(/^(.*?)\s+at\b/i) || [])[1] || null
+    const mat = (whereText.match(/Mat\s+(\d+)/i) || [])[1] || null
+    const fight = (whereText.match(/Fight\s+(\d+)/i) || [])[1] || null
+    const phase = (whereText.match(/Fight\s+\d+\s*-\s*(.+)$/i) || [])[1]?.trim() || null
+    const catM = block.match(/tournament-day__category-name'>[\s\S]*?<a[^>]*>([^<]+)<\/a>/)
+    const category = catM ? decodeHtmlEntities(catM[1].trim()) : null
+
+    const names = [...block.matchAll(/match-card__competitor-name'>([^<]+)</g)].map((m) => decodeHtmlEntities(m[1].trim()))
+    const wheres = [...block.matchAll(/match-card__child-where'>([^<]+)</g)].map((m) => decodeHtmlEntities(m[1].trim())).filter((w) => w && w !== '-')
+    const opponent = names.find((n) => normalizeName(n) !== self && !normalizeName(n).includes(self)) || wheres[0] || null
+
+    const time = t ? to24h(t[1], t[2], t[3]) : null
+    fights.push({
+      time,
+      day,
+      mat,
+      fight,
+      opponent,
+      category: [category, phase].filter(Boolean).join(' · ') || null,
+      status: bjjStatus(liClass, block),
+      _sort: MONTH_SORT(day) * 10000 + (time ? parseInt(time.replace(':', ''), 10) : 9999),
+    })
+  }
+  return fights
+}
+
+// Pick the fight to show: live > first pending (by date/time) > last one.
+export function pickBjjFight(fights) {
+  if (!fights.length) return null
+  const sorted = [...fights].sort((a, b) => a._sort - b._sort)
+  const live = sorted.find((f) => f.status === 'live')
+  const next = live || sorted.find((f) => f.status !== 'finished') || { ...sorted[sorted.length - 1], status: 'finished' }
+  const { _sort, ...rest } = next // eslint-disable-line no-unused-vars
+  return { ...rest, fights: [] }
+}
+
+// Fight-by-coordinates on a day page: the column headed "Mat N", then "FIGHT N".
+export function parseBjjDayFight(html, mat, fightNum) {
+  const headers = [...html.matchAll(/grid-column__header'>\s*Mat\s+(\d+)\s*</g)].map((m) => ({ pos: m.index, mat: m[1] }))
+  const col = headers.find((h) => h.mat === String(mat))
+  if (!col) return null
+  const nextCol = headers.find((h) => h.pos > col.pos)
+  const column = html.slice(col.pos, nextCol ? nextCol.pos : html.length)
+
+  const cards = column.split(/<div class='match-header'>/).slice(1)
+  for (const card of cards) {
+    const f = card.match(/match-header__fight'>\s*FIGHT\s+(\d+)/i)
+    if (!f || f[1] !== String(fightNum)) continue
+    const t = card.match(/match-header__when'>\s*(\d{1,2}):(\d{2})\s*(AM|PM)/i)
+    const cat = card.match(/match-header__category-name'>([^<]+)</)
+    const phase = card.match(/match-header__phase'>\(?([^<)]+)\)?</)
+    const names = [...card.matchAll(/match-card__competitor-name'>([^<]+)</g)]
+      .map((m) => decodeHtmlEntities(m[1].trim()))
+      .filter((n, i, arr) => arr.indexOf(n) === i)
+    const statusM = card.match(/match-header__fight-status([^']*)'/)
+    return {
+      time: t ? to24h(t[1], t[2], t[3]) : null,
+      mat: String(mat),
+      fight: String(fightNum),
+      fighters: names,
+      category: [cat ? decodeHtmlEntities(cat[1].trim()) : null, phase ? phase[1].trim() : null].filter(Boolean).join(' · ') || null,
+      status: bjjStatus(statusM ? statusM[1] : '', card),
+    }
+  }
+  return null
+}
+
+async function scrapeBjjDayFighter(fighter, competitors, base) {
+  const matches = matchBjjCompetitors(competitors, fighter.name)
+  if (!matches.length) return null
+  const all = []
+  for (const c of matches.slice(0, 3)) {
+    const html = await fetchPageText(`${base}/tournament_days/by_competitor?competitor_id=${c.id}`)
+    all.push(...parseBjjCompetitorMatches(html, c.name))
+  }
+  return pickBjjFight(all)
+}
+
 export async function scrapeAllFighters(fighters) {
   // Pre-fetch smoothcomp JSON API data once per unique event (bypasses Cloudflare)
   const smoothcompFighters = fighters.filter(f => {
@@ -462,12 +631,29 @@ export async function scrapeAllFighters(fighters) {
     }
   }))
 
+  // bjjcompsystem day pages: fetch the competitor list once per day URL
+  const bjjDayCache = {}
+  const getBjjCompetitors = (dayUrl) => {
+    if (!bjjDayCache[dayUrl]) {
+      bjjDayCache[dayUrl] = fetchPageText(dayUrl).then(parseBjjCompetitors)
+    }
+    return bjjDayCache[dayUrl]
+  }
+
   const results = await Promise.all(fighters.map(async (fighter) => {
     try {
       const url = fighter.matchlistUrl || fighter.bracketUrl || ''
+      const bjjDay = parseBjjDayUrl(url)
 
       // ── Fight-by-coordinates mode ──────────────────────
       if (fighter.trackMode === 'fight') {
+        if (bjjDay) {
+          const page = Math.max(1, Math.ceil(parseInt(fighter.mat, 10) / BJJ_MATS_PER_PAGE) || 1)
+          const html = await fetchPageText(`${bjjDay.dayUrl}?page=${page}`)
+          const data = parseBjjDayFight(html, fighter.mat, fighter.fightNum)
+          if (data) return { id: fighter.id, data: { ...data, trackMode: 'fight' }, error: null }
+          return { id: fighter.id, data: { trackMode: 'fight', mat: fighter.mat, fight: fighter.fightNum, fighters: [], status: 'notfound' }, error: null }
+        }
         if (url.includes('bjjcompsystem.com')) {
           const html = await fetchPageText(url)
           const data = parseBjjFightByCoords(html, fighter.mat, fighter.fightNum)
@@ -489,7 +675,15 @@ export async function scrapeAllFighters(fighters) {
         return { id: fighter.id, data: { trackMode: 'fight', mat: fighter.mat, fight: fighter.fightNum, fighters: [], status: 'notfound' }, error: null }
       }
 
-      // ── IBJJF (bjjcompsystem) ─────────────────────────
+      // ── IBJJF (bjjcompsystem) — day page (all mats) ───
+      if (bjjDay) {
+        const competitors = await getBjjCompetitors(bjjDay.dayUrl)
+        const data = await scrapeBjjDayFighter(fighter, competitors, bjjDay.base)
+        if (data && (data.time || data.mat)) return { id: fighter.id, data: { ...data, athlete: fighter.name }, error: null }
+        return { id: fighter.id, data: { athlete: fighter.name, status: 'notfound', fights: [] }, error: null }
+      }
+
+      // ── IBJJF (bjjcompsystem) — category page ─────────
       if (url.includes('bjjcompsystem.com')) {
         const html = await fetchPageText(url)
         const data = parseBjjCompSystem(html, fighter.name)
